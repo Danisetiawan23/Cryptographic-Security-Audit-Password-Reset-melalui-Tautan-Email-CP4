@@ -7,8 +7,6 @@ Membandingkan dua desain token:
   Desain B (KUAT) : token acak 256-bit, hanya hash SHA-256 disimpan, TTL 15 menit,
                     sekali pakai, perbandingan constant-time, respons seragam.
 
-Bukan kode produksi.
-
 Cara pakai:
   python reset_token_audit_menu.py          -> menu interaktif
   python reset_token_audit_menu.py --all    -> jalankan semua uji tanpa menu
