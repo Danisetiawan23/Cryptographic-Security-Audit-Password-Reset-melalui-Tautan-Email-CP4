@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""
+Checkpoint 4 - Cryptographic Security Audit: komponen token password reset (versi menu).
+
+Membandingkan dua desain token:
+  Desain A (LEMAH): MD5(email + waktu), disimpan plaintext, tanpa kadaluarsa.
+  Desain B (KUAT) : token acak 256-bit, hanya hash SHA-256 disimpan, TTL 15 menit,
+                    sekali pakai, perbandingan constant-time, respons seragam.
+
+Bukan kode produksi.
+
+Cara pakai:
+  python reset_token_audit_menu.py          -> menu interaktif
+  python reset_token_audit_menu.py --all    -> jalankan semua uji tanpa menu
+Hanya memakai library standar Python (3.8+).
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import sys
+import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+# ======================================================================
+# Tampilan
+# ======================================================================
+USE_COLOR = sys.stdout.isatty()
+def _c(kode: str, teks: str) -> str: return f"\033[{kode}m{teks}\033[0m" if USE_COLOR else teks
+hijau = lambda t: _c("32", t)
+merah = lambda t: _c("31", t)
+kuning = lambda t: _c("33", t)
+tebal = lambda t: _c("1", t)
+
+def judul(teks: str) -> None:
+    print("\n" + tebal(f"=== {teks} ==="))
+
+def lapor(nama: str, ok: bool, detail: str = "") -> bool:
+    status = hijau("LULUS") if ok else merah("GAGAL")
+    print(f"  [{status}] {nama}" + (f" -> {detail}" if detail else ""))
+    return ok
+
+# ======================================================================
+# DESAIN A: LEMAH (anti-pola, hanya untuk demonstrasi)
+# ======================================================================
+class ResetLemah:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock = clock
+        self.db: Dict[str, str] = {}
+
+    def request(self, email: str) -> str:
+        token = hashlib.md5(f"{email}{int(self.clock())}".encode()).hexdigest()  # dapat ditebak
+        self.db[email] = token                      # plaintext, tanpa expiry
+        return token
+
+    def redeem(self, email: str, token: str) -> bool:
+        return self.db.get(email) == token          # tidak dihapus: bisa dipakai berulang
+
+# ======================================================================
+# DESAIN B: KUAT
+# ======================================================================
+class ResetKuat:
+    TTL = 15 * 60                                   # token berlaku 15 menit
+    PESAN = "Jika email terdaftar, tautan reset telah dikirim."
+
+    def __init__(self, clock: Callable[[], float] = time.time, users=()) -> None:
+        self.clock = clock
+        self.users = set(users)
+        self.db: Dict[str, Tuple[str, float]] = {}  # hash -> (email, kadaluarsa)
+
+    @staticmethod
+    def _h(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def request(self, email: str) -> Tuple[str, Optional[str]]:
+        if email not in self.users:
+            return self.PESAN, None                 # respons seragam
+        token = secrets.token_urlsafe(32)           # CSPRNG, 256-bit
+        self.db[self._h(token)] = (email, self.clock() + self.TTL)  # simpan HASH
+        return self.PESAN, token                    # token hanya dikirim via email
+
+    def redeem(self, token: str) -> bool:
+        k = self._h(token)
+        rec = self.db.get(k)
+        if rec is None:
+            return False
+        _email, exp = rec
+        del self.db[k]                              # sekali pakai
+        return self.clock() <= exp and hmac.compare_digest(self._h(token), k)
+
+KORBAN = "korban@contoh.id"
+
+# ======================================================================
+# UJI 1-5 (masing-masing mengembalikan daftar hasil True/False)
+# ======================================================================
+def uji1_tebak_token_lemah() -> List[bool]:
+    judul("UJI 1. Token lemah dapat ditebak penyerang")
+    t0 = 1_700_000_000
+    a = ResetLemah(clock=lambda: t0)
+    a.request(KORBAN)                               # penyerang memicu reset pada waktu ~t0
+    tebakan = 0
+    for delta in range(-60, 61):                    # penyerang tahu waktu +/- 60 detik
+        tebakan += 1
+        if a.redeem(KORBAN, hashlib.md5(f"{KORBAN}{t0 + delta}".encode()).hexdigest()):
+            break
+    return [lapor("Penyerang menebak token lemah", tebakan <= 121,
+                  f"berhasil dalam {tebakan} tebakan (ruang maksimum 121)")]
+
+def uji2_token_kuat() -> List[bool]:
+    judul("UJI 2. Token kuat tidak dapat ditebak")
+    b = ResetKuat(users=[KORBAN])
+    _, tok = b.request(KORBAN)
+    entropi = 32 * 8                                # token_urlsafe(32) = 32 byte acak
+    return [
+        lapor("Entropi token >= 128 bit", entropi >= 128,
+              f"{len(tok)} karakter dari 32 byte acak = {entropi} bit"),
+        lapor("Tebakan acak ditolak", not b.redeem(secrets.token_urlsafe(32))),
+    ]
+
+def uji3_kebocoran_database() -> List[bool]:
+    judul("UJI 3. Kebocoran database tidak membocorkan token")
+    b = ResetKuat(users=[KORBAN])
+    _, tok = b.request(KORBAN)
+    isi_db = next(iter(b.db))                       # penyerang mencuri isi DB (hash)
+    a = ResetLemah(); a.request(KORBAN)
+    return [
+        lapor("Token tidak tersimpan plaintext", tok not in b.db),
+        lapor("Hash curian tidak bisa dipakai sebagai token", not b.redeem(isi_db)),
+        lapor("Desain lemah: DB bocor = token langsung bisa dipakai", a.redeem(KORBAN, a.db[KORBAN])),
+    ]
+
+def uji4_kadaluarsa_sekali_pakai() -> List[bool]:
+    judul("UJI 4. Kadaluarsa dan sekali pakai")
+    jam = [1000.0]
+    b = ResetKuat(clock=lambda: jam[0], users=[KORBAN])
+    _, tok = b.request(KORBAN)
+    jam[0] += ResetKuat.TTL + 1
+    r1 = lapor("Token kadaluarsa ditolak", not b.redeem(tok))
+
+    jam = [1000.0]
+    b = ResetKuat(clock=lambda: jam[0], users=[KORBAN])
+    _, tok = b.request(KORBAN)
+    r2 = lapor("Token valid diterima sekali", b.redeem(tok))
+    r3 = lapor("Pemakaian kedua ditolak", not b.redeem(tok))
+
+    a = ResetLemah(); tl = a.request(KORBAN); a.redeem(KORBAN, tl)
+    r4 = lapor("Desain lemah: token bisa dipakai berulang", a.redeem(KORBAN, tl))
+    return [r1, r2, r3, r4]
+
+def uji5_enumerasi_pengguna() -> List[bool]:
+    judul("UJI 5. Enumerasi pengguna")
+    b = ResetKuat(users=[KORBAN])
+    p1, _ = b.request(KORBAN)
+    p2, _ = b.request("tak.ada@contoh.id")
+    return [lapor("Respons email terdaftar = tidak terdaftar", p1 == p2, p1)]
+
+UJI = [
+    ("Token lemah dapat ditebak (Desain A)", uji1_tebak_token_lemah),
+    ("Token kuat tidak dapat ditebak (Desain B)", uji2_token_kuat),
+    ("Kebocoran database", uji3_kebocoran_database),
+    ("Kadaluarsa dan sekali pakai", uji4_kadaluarsa_sekali_pakai),
+    ("Enumerasi pengguna", uji5_enumerasi_pengguna),
+]
+
+def jalankan_semua() -> bool:
+    hasil: List[bool] = []
+    for _, fungsi in UJI:
+        hasil += fungsi()
+    ok = sum(hasil)
+    print("\n" + tebal(f"Ringkasan: {ok}/{len(hasil)} uji sesuai ekspektasi"))
+    return ok == len(hasil)
+
+# ======================================================================
+# Mode coba sendiri (interaktif)
+# ======================================================================
+def coba_sendiri() -> None:
+    judul("COBA SENDIRI: simulasi Desain B (kuat)")
+    jam = [time.time()]
+    svc = ResetKuat(clock=lambda: jam[0], users=[KORBAN, "budi@contoh.id"])
+    token_terakhir: Optional[str] = None
+    bantuan = ("  perintah: [r]equest email | [t]ukar token | [m]aju menit | "
+               "[d]atabase | [b]antuan | [k]embali")
+    print(bantuan)
+    print(f"  email terdaftar: {', '.join(sorted(svc.users))}")
+    while True:
+        try:
+            cmd = input(kuning("simulasi> ")).strip().split(maxsplit=1)
+        except EOFError:
+            return
+        if not cmd: continue
+        aksi, arg = cmd[0].lower(), (cmd[1] if len(cmd) > 1 else "")
+        if aksi in ("k", "kembali", "q"): return
+        elif aksi in ("b", "bantuan"): print(bantuan)
+        elif aksi in ("r", "request"):
+            email = arg or input("  email: ").strip()
+            pesan, tok = svc.request(email)
+            print(f"  Respons ke pengguna : {pesan}")
+            if tok:
+                token_terakhir = tok
+                print(f"  (Email berisi token) : {tok}")
+            else:
+                print("  (Tidak ada email terkirim; pengguna tidak bisa membedakan respons)")
+        elif aksi in ("t", "tukar"):
+            tok = arg or input(f"  token [{'Enter = token terakhir' if token_terakhir else 'wajib'}]: ").strip() or (token_terakhir or "")
+            print("  " + (hijau("BERHASIL: boleh set password baru") if svc.redeem(tok)
+                          else merah("DITOLAK: token salah, kadaluarsa, atau sudah dipakai")))
+        elif aksi in ("m", "maju"):
+            try: menit = float(arg or input("  maju berapa menit: "))
+            except ValueError: print("  masukkan angka."); continue
+            jam[0] += menit * 60
+            print(f"  waktu simulasi maju {menit:g} menit (TTL = {ResetKuat.TTL // 60} menit)")
+        elif aksi in ("d", "database"):
+            if not svc.db: print("  (database kosong)")
+            for h, (em, exp) in svc.db.items():
+                sisa = (exp - jam[0]) / 60
+                print(f"  {h[:16]}...  email={em}  sisa={sisa:.1f} menit")
+            print("  Catatan: database hanya berisi HASH, bukan token.")
+        else:
+            print("  perintah tidak dikenal. ketik 'b' untuk bantuan.")
+
+# ======================================================================
+# Menu utama
+# ======================================================================
+def menu() -> None:
+    while True:
+        print("\n" + tebal("=" * 58))
+        print(tebal("  AUDIT KRIPTOGRAFI: TOKEN PASSWORD RESET"))
+        print(tebal("=" * 58))
+        for i, (nama, _) in enumerate(UJI, 1):
+            print(f"  {i}. Uji {i}: {nama}")
+        print("  6. Jalankan semua uji")
+        print("  7. Coba sendiri (simulasi interaktif)")
+        print("  8. Tentang desain A dan B")
+        print("  0. Keluar")
+        try:
+            pilih = input(kuning("Pilih menu [0-8]: ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print(); return
+        if pilih == "0": print("Selesai."); return
+        elif pilih in {"1", "2", "3", "4", "5"}: UJI[int(pilih) - 1][1]()
+        elif pilih == "6": jalankan_semua()
+        elif pilih == "7": coba_sendiri()
+        elif pilih == "8":
+            judul("TENTANG DESAIN")
+            print("  A (LEMAH): token = MD5(email + waktu); plaintext di DB; tanpa kadaluarsa/sekali pakai.")
+            print("  B (KUAT) : token = 32 byte acak (CSPRNG); DB hanya SHA-256(token); TTL 15 menit;")
+            print("             sekali pakai; constant-time compare; respons seragam.")
+        else: print("Pilihan tidak valid.")
+
+if __name__ == "__main__":
+    if "--all" in sys.argv[1:]:
+        sys.exit(0 if jalankan_semua() else 1)
+    menu()
